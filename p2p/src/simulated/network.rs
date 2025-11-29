@@ -28,6 +28,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::{Duration, SystemTime},
+    sync::{Arc, Mutex},
 };
 use tracing::{debug, error, trace, warn};
 
@@ -105,6 +106,8 @@ pub struct Network<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> 
     // Metrics for received and sent messages
     received_messages: Family<metrics::Message, Counter>,
     sent_messages: Family<metrics::Message, Counter>,
+
+    dnet: DeterministicNetwork,
 }
 
 impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> {
@@ -145,6 +148,7 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 subscribers: Vec::new(),
                 received_messages,
                 sent_messages,
+                dnet: DeterministicNetwork::default(),
             },
             Oracle::new(oracle_sender.clone()),
         )
@@ -227,6 +231,7 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                             public_key.clone(),
                             self.get_next_socket(),
                             self.max_size,
+                            self.dnet.clone()
                         );
                         self.peers.insert(public_key.clone(), peer);
                     }
@@ -274,6 +279,7 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                         public_key.clone(),
                         self.get_next_socket(),
                         self.max_size,
+                        self.dnet.clone()
                     );
                     self.peers.insert(public_key.clone(), peer);
                 }
@@ -369,6 +375,7 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                     success_rate,
                     self.max_size,
                     self.received_messages.clone(),
+                    self.dnet.clone(),
                 );
                 self.links.insert(key, link);
                 send_result(result, Ok(()))
@@ -691,6 +698,7 @@ impl<P: PublicKey> Peer<P> {
         public_key: P,
         socket: SocketAddr,
         max_size: usize,
+        dnet: DeterministicNetwork,
     ) -> Self {
         // The control is used to register channels.
         // There is exactly one mailbox created for each channel that the peer is registered for.
@@ -762,7 +770,7 @@ impl<P: PublicKey> Peer<P> {
             let inbox_sender = inbox_sender.clone();
             move |context| async move {
                 // Initialize listener
-                let mut listener = context.bind(socket).await.unwrap();
+                let mut listener = dnet.bind(socket).await.unwrap();
 
                 // Continually accept new connections
                 while let Ok((_, _, mut stream)) = listener.accept().await {
@@ -845,13 +853,14 @@ impl Link {
         success_rate: f64,
         max_size: usize,
         received_messages: Family<metrics::Message, Counter>,
+        dnet: DeterministicNetwork,
     ) -> Self {
         // Spawn a task that will wait for messages to be sent to the link and then send them
         // over the network.
         let (inbox, mut outbox) = mpsc::unbounded::<(Channel, Bytes, SystemTime)>();
         context.with_label("link").spawn(move |context| async move {
             // Dial the peer and handshake by sending it the dialer's public key
-            let (mut sink, _) = context.dial(socket).await.unwrap();
+            let (mut sink, _) = dnet.dial(socket).await.unwrap();
             if let Err(err) = send_frame(&mut sink, &dialer, max_size).await {
                 error!(?err, "failed to send public key to listener");
                 return;
@@ -894,6 +903,113 @@ impl Link {
             .unbounded_send((channel, message, receive_complete_at))
             .map_err(|_| Error::NetworkClosed)?;
         Ok(())
+    }
+}
+
+// Implementation of runtime::network::deterministic::Network
+// See https://github.com/commonwarexyz/monorepo/issues/2344
+
+use commonware_runtime::{mocks, Error as RuntimeError};
+use commonware_utils::StableBuf;
+
+struct Sink {
+    sender: mocks::Sink,
+}
+
+impl commonware_runtime::Sink for Sink {
+    async fn send(&mut self, msg: impl Into<StableBuf> + Send) -> Result<(), RuntimeError> {
+        self.sender.send(msg).await.map_err(|_| RuntimeError::SendFailed)
+    }
+}
+
+struct Stream {
+    receiver: mocks::Stream,
+}
+
+impl commonware_runtime::Stream for Stream {
+    async fn recv(&mut self, buf: impl Into<StableBuf> + Send) -> Result<StableBuf, RuntimeError> {
+        self.receiver.recv(buf).await.map_err(|_| RuntimeError::RecvFailed)
+    }
+}
+
+struct Listener {
+    address: SocketAddr,
+    listener: mpsc::UnboundedReceiver<(SocketAddr, mocks::Sink, mocks::Stream)>,
+}
+
+impl commonware_runtime::Listener for Listener {
+    type Sink = Sink;
+    type Stream = Stream;
+
+    async fn accept(&mut self) -> Result<(SocketAddr, Self::Sink, Self::Stream), RuntimeError> {
+        let (socket, sender, receiver) = self.listener.next().await.ok_or(RuntimeError::ReadFailed)?;
+        Ok((socket, Sink { sender }, Stream { receiver }))
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr, std::io::Error> {
+        Ok(self.address)
+    }
+}
+
+type Dialable = mpsc::UnboundedSender<(
+    SocketAddr,
+    mocks::Sink,   // Listener -> Dialer
+    mocks::Stream, // Dialer -> Listener
+)>;
+
+#[derive(Clone)]
+struct DeterministicNetwork {
+    listeners: Arc<Mutex<HashMap<SocketAddr, Dialable>>>,
+}
+
+impl Default for DeterministicNetwork {
+    fn default() -> Self {
+        Self {
+            listeners: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl DeterministicNetwork {
+    async fn bind(&self, socket: SocketAddr) -> Result<Listener, RuntimeError> {
+        // Ensure the port is not already bound
+        let mut listeners = self.listeners.lock().unwrap();
+        if listeners.contains_key(&socket) {
+            return Err(RuntimeError::BindFailed);
+        }
+
+        // Bind the socket
+        let (sender, receiver) = mpsc::unbounded();
+        listeners.insert(socket, sender);
+        Ok(Listener {
+            address: socket,
+            listener: receiver,
+        })
+    }
+
+    async fn dial(&self, socket: SocketAddr) -> Result<(Sink, Stream), RuntimeError> {
+        // Get listener
+        let mut sender = {
+            let listeners = self.listeners.lock().unwrap();
+            let sender = listeners.get(&socket).ok_or(RuntimeError::ConnectionFailed)?;
+            sender.clone()
+        };
+
+        // Construct connection
+        let (dialer_sender, dialer_receiver) = mocks::Channel::init();
+        let (listener_sender, listener_receiver) = mocks::Channel::init();
+        sender
+            .send((socket, dialer_sender, listener_receiver))
+            .await
+            .map_err(|_| RuntimeError::ConnectionFailed)?;
+        Ok((
+            Sink {
+                sender: listener_sender,
+            },
+            Stream {
+                receiver: dialer_receiver,
+            },
+        ))
     }
 }
 
